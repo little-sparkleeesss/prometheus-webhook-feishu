@@ -11,8 +11,7 @@ import (
 )
 
 const (
-	// selfTestTimeout leaves room for the local server to finish its own Lark
-	// call before the client gives up.
+	// selfTestTimeout leaves room for the local server's Lark call.
 	selfTestTimeout          = larkRequestTimeout + 5*time.Second
 	maxSelfTestResponseBytes = 4 << 10
 )
@@ -28,7 +27,6 @@ func defaultSelfTestClient() *http.Client {
 }
 
 // selfTestPayload builds the fixed Alertmanager payload used by --self-test.
-// The alertname and cluster make the resulting card easy to identify.
 func selfTestPayload() alertmanagerPayload {
 	return alertmanagerPayload{
 		Status: "firing",
@@ -50,14 +48,33 @@ func selfTestPayload() alertmanagerPayload {
 	}
 }
 
-// runSelfTest posts one alert to the local webhook and reports the outcome.
-// It returns a process exit code. The token is only used in the request
-// header and is never written to stdout.
+// runSelfTest posts one alert to the local webhook and returns an exit code.
+// The token is never printed.
 func runSelfTest(getenv func(string) string, stdout io.Writer, client *http.Client) int {
 	cfg, err := loadConfig(getenv)
 	if err != nil {
 		fmt.Fprintf(stdout, "self-test failed: invalid configuration: %s\n", err)
 		return 1
+	}
+	if client == nil {
+		client = defaultSelfTestClient()
+	}
+
+	scheme := "http"
+	tlsConfig, err := selfTestTLSConfig(cfg.tls)
+	if err != nil {
+		fmt.Fprintf(stdout, "self-test failed: invalid TLS configuration: %s\n", err)
+		return 1
+	}
+	if tlsConfig != nil {
+		scheme = "https"
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.TLSClientConfig = tlsConfig
+		client = &http.Client{
+			Timeout:       client.Timeout,
+			Transport:     transport,
+			CheckRedirect: client.CheckRedirect,
+		}
 	}
 
 	body, err := json.Marshal(selfTestPayload())
@@ -66,7 +83,7 @@ func runSelfTest(getenv func(string) string, stdout io.Writer, client *http.Clie
 		return 1
 	}
 
-	endpoint := "http://127.0.0.1:" + cfg.port + webhookPath
+	endpoint := scheme + "://127.0.0.1:" + cfg.port + webhookPath
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintf(stdout, "self-test failed: build request: %s\n", err)
@@ -77,7 +94,11 @@ func runSelfTest(getenv func(string) string, stdout io.Writer, client *http.Clie
 
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Fprintf(stdout, "self-test failed: local webhook request: %s\n", err)
+		if tlsConfig != nil {
+			fmt.Fprintf(stdout, "self-test failed: local webhook request: %s (the local server must present the certificate in TLS_CERT_FILE)\n", err)
+		} else {
+			fmt.Fprintf(stdout, "self-test failed: local webhook request: %s\n", err)
+		}
 		return 1
 	}
 	defer resp.Body.Close()

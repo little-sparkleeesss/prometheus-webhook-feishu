@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,6 +22,7 @@ const (
 	authorizationScheme   = "Bearer "
 	webhookPath           = "/webhook"
 	healthPath            = "/healthz"
+	readyPath             = "/readyz"
 )
 
 type handler struct {
@@ -28,23 +30,45 @@ type handler struct {
 	lark   *larkClient
 	logger *slog.Logger
 	sem    chan struct{}
+	auth   *clientAuth
+	ready  func() error
 }
 
 func newHandler(cfg config, lark *larkClient, logger *slog.Logger) *handler {
+	return newHandlerWithAuth(cfg, lark, logger, nil, nil)
+}
+
+func newHandlerWithAuth(cfg config, lark *larkClient, logger *slog.Logger, auth *clientAuth, ready func() error) *handler {
 	return &handler{
 		cfg:    cfg,
 		lark:   lark,
 		logger: logger,
 		sem:    make(chan struct{}, maxConcurrentRequests),
+		auth:   auth,
+		ready:  ready,
 	}
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case webhookPath:
-		h.handleWebhook(w, r)
 	case healthPath:
 		h.handleHealthz(w, r)
+		return
+	case readyPath:
+		h.handleReadyz(w, r)
+		return
+	}
+
+	// Probe endpoints are the only paths reachable without a client certificate.
+	if err := h.auth.authorizeRequest(r); err != nil {
+		status, message, reason := clientAuthRejection(err)
+		h.reject(w, status, message, reason)
+		return
+	}
+
+	switch r.URL.Path {
+	case webhookPath:
+		h.handleWebhook(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -112,6 +136,7 @@ func (h *handler) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		"cluster", logCluster(payload),
 		"duration_ms", elapsed.Milliseconds(),
 	}
+	attrs = append(attrs, tlsLogAttrs(r)...)
 	if sendErr != nil {
 		var larkErr *larkError
 		if errors.As(sendErr, &larkErr) {
@@ -146,6 +171,30 @@ func (h *handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// handleReadyz reports whether revocation material is usable. Only a fixed
+// reason is exposed.
+func (h *handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err := validateWebhookURL(h.cfg.webhookURL); err != nil {
+		writeError(w, http.StatusInternalServerError, "invalid configuration")
+		return
+	}
+	if h.ready != nil {
+		if err := h.ready(); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "not ready",
+				"reason": "client_cert_revocation_unavailable",
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 func (h *handler) reject(w http.ResponseWriter, status int, message, reason string) {
 	h.logger.Warn("webhook rejected", "event", "webhook_rejected", "reason", reason)
 	writeError(w, status, message)
@@ -163,17 +212,14 @@ func (h *handler) authorized(r *http.Request) bool {
 	return secureEqual(provided, h.cfg.token)
 }
 
-// secureEqual hashes both inputs first so comparison time does not depend on
-// the input length.
+// secureEqual compares two strings in constant time, regardless of length.
 func secureEqual(a, b string) bool {
 	left := sha256.Sum256([]byte(a))
 	right := sha256.Sum256([]byte(b))
 	return subtle.ConstantTimeCompare(left[:], right[:]) == 1
 }
 
-// redactLarkMessage drops an upstream error message entirely when it contains
-// a local secret, avoiding partial replacement that could mangle diagnostics
-// when a short token or key is a common substring.
+// redactLarkMessage redacts the whole message if it contains a local secret.
 func (h *handler) redactLarkMessage(msg string) string {
 	for _, secret := range []string{h.cfg.webhookURL, h.cfg.token, webhookKey(h.cfg.webhookURL)} {
 		if secret != "" && strings.Contains(msg, secret) {
@@ -192,6 +238,40 @@ func logCluster(p alertmanagerPayload) string {
 		return "-"
 	}
 	return truncateRunes(value, maxClusterLogRunes)
+}
+
+func clientAuthRejection(err error) (int, string, string) {
+	switch {
+	case errors.Is(err, errClientCertRequired):
+		return http.StatusUnauthorized, "unauthorized", "client_cert_required"
+	case errors.Is(err, errClientCertRevoked):
+		return http.StatusForbidden, "forbidden", "client_cert_revoked"
+	case errors.Is(err, errCRLExpired), errors.Is(err, errCRLUnavailable):
+		return http.StatusServiceUnavailable, "client certificate revocation check unavailable", "client_cert_revocation_unavailable"
+	default:
+		return http.StatusForbidden, "forbidden", "client_cert_invalid"
+	}
+}
+
+func tlsLogAttrs(r *http.Request) []any {
+	if r.TLS == nil {
+		return nil
+	}
+	attrs := []any{
+		"tls_version", tls.VersionName(r.TLS.Version),
+		"tls_cipher", tls.CipherSuiteName(r.TLS.CipherSuite),
+		"tls_curve", r.TLS.CurveID.String(),
+	}
+	if len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0 {
+		leaf := r.TLS.VerifiedChains[0][0]
+		if leaf.SerialNumber != nil {
+			attrs = append(attrs, "client_serial", leaf.SerialNumber.Text(16))
+		}
+		if cn := cleanValue(leaf.Subject.CommonName); cn != "" {
+			attrs = append(attrs, "client_cn", truncateRunes(cn, maxClusterLogRunes))
+		}
+	}
+	return attrs
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
