@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -331,6 +332,39 @@ func TestHandlerHealthz(t *testing.T) {
 	recorder = doRequest(t, h, http.MethodGet, "/healthz", "", "")
 	if recorder.Code != http.StatusInternalServerError {
 		t.Fatalf("invalid config status = %d, want 500", recorder.Code)
+	}
+}
+
+func TestHandlerReadyz(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	cfg := config{webhookURL: validWebhookURL, token: "", port: "5000"}
+	lark := newLarkClient(unusedLarkURL, defaultHTTPClient())
+
+	ready := newHandlerWithAuth(cfg, lark, logger, nil, nil)
+	recorder := doRequest(t, ready, http.MethodGet, "/readyz", "", "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+
+	notReady := newHandlerWithAuth(cfg, lark, logger, nil, func() error { return errors.New("crl unavailable") })
+	recorder = doRequest(t, notReady, http.MethodGet, "/readyz", "", "")
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", recorder.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body["reason"] != "client_cert_revocation_unavailable" {
+		t.Fatalf("reason = %q, want fixed reason", body["reason"])
+	}
+	if strings.Contains(recorder.Body.String(), "crl unavailable") {
+		t.Fatal("readiness response must not contain internal error details")
+	}
+
+	recorder = doRequest(t, ready, http.MethodPost, "/readyz", "", "")
+	if recorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /readyz status = %d, want 405", recorder.Code)
 	}
 }
 
