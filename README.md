@@ -113,6 +113,14 @@ kubectl -n prometheus exec deploy/feishu-notify -- /prometheus-webhook-feishu --
 
 ## 构建与运行
 
+本地构建：
+
+```bash
+go build -o bin/prometheus-webhook-feishu .
+```
+
+容器构建与运行：
+
 ```bash
 podman build -t prometheus-webhook-feishu .
 podman run --rm -p 5000:5000 \
